@@ -72,6 +72,29 @@ class ReleasesTest(unittest.TestCase):
         self.assertTrue({"c/d", "e/f"} <= set(names))
         self.assertEqual(streams, {"a/b": {"x/"}})
 
+    def test_every_part_of_a_suite_has_a_stream(self):
+        suite = {"github": "A/B", "core": {"folder": "X", "tag": "Core-v"},
+                 "modules": [{"folder": "X_Y", "tag": "Y-v", "name": "Y"}]}
+        names, streams = releases.wanted([], set(), {"sources": {}, "suites": {"1": suite}})
+        self.assertEqual(names["a/b"], "A/B")
+        self.assertEqual(streams, {"a/b": {"Core-v", "Y-v"}})
+
+    def test_suites_are_complete(self):
+        import csv
+
+        root = pathlib.Path(__file__).parents[1]
+        with open(root / "addons.csv", encoding="utf-8", newline="") as file:
+            rows = {row["id"]: row for row in csv.DictReader(file)}
+        for key, suite in json.loads((root / "extra.json").read_text())["suites"].items():
+            self.assertEqual(rows[key]["full_name"], suite["github"])
+            parts = [suite["core"], *suite["modules"]]
+            folders = [part["folder"] for part in parts]
+            self.assertEqual(len(set(folders)), len(parts))
+            self.assertEqual(len({part["tag"] for part in parts}), len(parts))
+            for part in suite["modules"]:
+                self.assertTrue(part["name"])
+                self.assertTrue(set(part.get("needs", [])) <= set(folders))
+
     def test_extra_sources_name_rows_that_exist(self):
         import csv
 

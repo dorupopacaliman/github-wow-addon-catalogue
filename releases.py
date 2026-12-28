@@ -53,6 +53,12 @@ def wanted(rows, pointers, extra):
     for row in rows:
         if prefix := row.get("release_tag_prefix"):
             streams.setdefault(row["full_name"].lower(), set()).add(prefix)
+    # An add-on whose parts are released one by one, each under tags of its own.
+    for suite in extra.get("suites", {}).values():
+        names.setdefault(suite["github"].lower(), suite["github"])
+        streams.setdefault(suite["github"].lower(), set()).update(
+            part["tag"] for part in [suite["core"], *suite["modules"]]
+        )
     return names, streams
 
 
