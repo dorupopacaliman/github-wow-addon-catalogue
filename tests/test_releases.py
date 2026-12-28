@@ -1,0 +1,75 @@
+import json
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).parents[1]))
+import releases
+
+
+def release(tag, *names, draft=False, prerelease=False, total=None):
+    nodes = [{"name": name, "downloadUrl": ""} for name in names]
+    return {
+        "tagName": tag,
+        "isDraft": draft,
+        "isPrerelease": prerelease,
+        "releaseAssets": {"totalCount": total or len(nodes), "nodes": nodes},
+    }
+
+
+class ReleasesTest(unittest.TestCase):
+    def test_keeps_zip_files_and_release_json_of_complete_releases(self):
+        entry = releases.release_entry(release("v1", "b.zip", "a.zip", "release.json", "a.txt"))
+        self.assertEqual(entry, {"tag": "v1", "assets": ["a.zip", "b.zip", "release.json"]})
+        self.assertIsNone(releases.release_entry(release("v1", "a.zip", total=101)))
+        self.assertIsNone(releases.release_entry(release("v1", "a.txt")))
+        self.assertIsNone(releases.release_entry(None))
+
+    def test_streams_use_their_newest_stable_release(self):
+        node = {
+            "latestRelease": release("other/1", "o.zip"),
+            "releases": {
+                "nodes": [
+                    release("x/3", "x3.zip", prerelease=True),
+                    release("other/1", "o.zip"),
+                    release("x/2", "x2.zip"),
+                    release("x/1", "x1.zip"),
+                ]
+            },
+        }
+        index = releases.collect({"a/b": node, "gone/gone": None}, {"a/b": {"x/", "y/"}})
+        self.assertEqual(index["streams"], {"a/b|x/": {"tag": "x/2", "assets": ["x2.zip"]}})
+        self.assertEqual(index["repos"]["a/b"]["tag"], "other/1")
+        self.assertEqual(json.loads(releases.dump(index)), index)
+
+    def test_unanswered_repositories_keep_their_entry_and_deleted_ones_do_not(self):
+        old = {"tag": "v1", "assets": ["a.zip"]}
+        index = {"format": 1, "repos": {}, "streams": {}}
+        previous = {"repos": {"a/silent": old, "a/deleted": old}, "streams": {"a/silent|x/": old}}
+        releases.keep_unanswered(index, previous, {"a/deleted": None})
+        self.assertEqual(index["repos"], {"a/silent": old})
+        self.assertEqual(index["streams"], {"a/silent|x/": old})
+
+    def test_every_source_is_collected_once(self):
+        rows = [{"full_name": "A/B", "release_tag_prefix": "x/"}, {"full_name": "a/b"}]
+        extra = {"sources": {"one": {"github": "C/D"}, "two": {"wowi": 1}}}
+        names, streams = releases.wanted(rows, {"a/B", "E/F"}, extra)
+        self.assertEqual(names["a/b"], "A/B")
+        self.assertTrue({"c/d", "e/f"} <= set(names))
+        self.assertEqual(streams, {"a/b": {"x/"}})
+
+    def test_extra_sources_name_rows_that_exist(self):
+        import csv
+
+        root = pathlib.Path(__file__).parents[1]
+        with open(root / "addons.csv", encoding="utf-8", newline="") as file:
+            ids = {row["id"] for row in csv.DictReader(file)}
+        extra = json.loads((root / "extra.json").read_text())
+        for name, source in extra["sources"].items():
+            self.assertEqual(len(source), 1, name)
+            if row := source.get("catalogue"):
+                self.assertIn(row, ids, name)
+
+
+if __name__ == "__main__":
+    unittest.main()

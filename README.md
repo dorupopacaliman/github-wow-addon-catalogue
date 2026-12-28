@@ -31,6 +31,20 @@ retained only when no fresh row covers that folder group in that stream.
 Without an established identity, a failed complete package must not turn an
 optional recorder into the repository's base add-on.
 
+## Latest releases and extra sources
+
+`releases.json` has the latest release (tag and ZIP names) of every repository
+in the catalogue. `releases.py` refreshes it every four hours. Forever Launcher
+compares its tag with the one github.com shows and downloads the file directly,
+so checking for updates does not use GitHub's API, which allows only 60 requests
+an hour for a whole home network without an account.
+
+`extra.json` adds official releases to add-ons that AddonForge's own list only
+knows on CurseForge. The key is the id in that list; the value has exactly one
+of `catalogue` (a row id in `addons.csv`), `github` (`owner/name`) or `wowi`
+(a WoWInterface id). Only link what the add-on's author publishes, never a
+re-upload.
+
 ## Polestar complete package
 
 Verified against the author's [v0.2.6 release](https://github.com/fitzforge/polestar/releases/tag/v0.2.6)

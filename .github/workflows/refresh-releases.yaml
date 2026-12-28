@@ -1,0 +1,36 @@
+---
+name: Refresh latest releases
+on:
+  schedule:
+    - cron: "47 */4 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [extra.json, releases.py, .github/workflows/refresh-releases.yaml]
+permissions:
+  contents: write
+concurrency:
+  # Both jobs push to main.
+  group: refresh-add-on-catalogue
+  cancel-in-progress: false
+jobs:
+  releases:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: python3 tests/test_releases.py
+      - name: Collect the latest release of every repository
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 releases.py
+      - name: Commit
+        run: |
+          if [ -z "$(git status --porcelain -- releases.json)" ]; then
+            exit 0
+          fi
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add releases.json
+          git commit -m "Refresh latest releases"
+          git push
