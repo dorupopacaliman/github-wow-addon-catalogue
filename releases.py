@@ -17,7 +17,8 @@ from concurrent.futures import ThreadPoolExecutor
 BATCH = 40
 PARALLEL = 2
 MAX_ASSETS = 60
-STREAM_RELEASES = 50
+STREAM_PAGE = 50
+STREAM_PAGES = 20
 # Read by the add-on manager next to addons.csv.
 POINTERS_URL = "https://raw.githubusercontent.com/Topher121/AddonForge/main/catalog/forever.json"
 BUILT_IN = (
@@ -55,6 +56,10 @@ def wanted(rows, pointers, extra):
     return names, streams
 
 
+def is_stable(release):
+    return not release["isDraft"] and not release["isPrerelease"]
+
+
 def release_entry(release):
     if not release or release["isDraft"]:
         return None
@@ -80,12 +85,10 @@ def collect(nodes, streams):
             repos[name] = entry
         for prefix in streams.get(name, ()):
             for release in node.get("releases", {}).get("nodes", []):
-                if release["tagName"].startswith(prefix) and not release["isPrerelease"]:
+                if release["tagName"].startswith(prefix) and is_stable(release):
                     if entry := release_entry(release):
                         stream_entries[f"{name}|{prefix}"] = entry
-                        break
-                    if not release["isDraft"]:
-                        break
+                    break
     return {"format": 1, "repos": repos, "streams": stream_entries}
 
 
@@ -101,23 +104,10 @@ def dump(index):
     return '{"format":1,\n' + ",\n".join(lines) + "}\n"
 
 
-def query(token, names, streams):
-    fields = []
-    for number, (key, name) in enumerate(names):
-        owner, repository = name.split("/")
-        more = (
-            f" releases(first:{STREAM_RELEASES},orderBy:{{field:CREATED_AT,direction:DESC}})"
-            f"{{nodes{{{RELEASE}}}}}"
-            if key in streams
-            else ""
-        )
-        fields.append(
-            f"r{number}:repository(owner:{json.dumps(owner)},name:{json.dumps(repository)})"
-            f"{{latestRelease{{{RELEASE}}}{more}}}"
-        )
+def ask(token, text):
     request = urllib.request.Request(
         "https://api.github.com/graphql",
-        json.dumps({"query": "{" + " ".join(fields) + "}"}).encode(),
+        json.dumps({"query": text}).encode(),
         {"Authorization": f"Bearer {token}", "User-Agent": "wow-addon-catalogue"},
     )
     with urllib.request.urlopen(request, timeout=60) as response:
@@ -126,14 +116,55 @@ def query(token, names, streams):
     fatal = [e for e in answer.get("errors", []) if e.get("type") != "NOT_FOUND"]
     if fatal or not answer.get("data"):
         raise RuntimeError(str(fatal or answer)[:500])
-    return {key: answer["data"].get(f"r{number}") for number, (key, _) in enumerate(names)}
+    return answer["data"]
 
 
-def query_or_split(token, names, streams):
+def repository(name):
+    owner, repo = name.split("/")
+    return f"repository(owner:{json.dumps(owner)},name:{json.dumps(repo)})"
+
+
+def query(token, names):
+    fields = [
+        f"r{number}:{repository(name)}{{latestRelease{{{RELEASE}}}}}"
+        for number, (_, name) in enumerate(names)
+    ]
+    data = ask(token, "{" + " ".join(fields) + "}")
+    return {key: data.get(f"r{number}") for number, (key, _) in enumerate(names)}
+
+
+def stream_releases(token, name, prefixes, ask=ask):
+    """The newest releases of one repository, as many as it takes to see each
+    of its streams. Some release daily, others were last released long ago."""
+    found, missing, after = [], set(prefixes), "null"
+    for _ in range(STREAM_PAGES):
+        order = "orderBy:{field:CREATED_AT,direction:DESC}"
+        data = ask(
+            token,
+            f"{{r:{repository(name)}{{releases(first:{STREAM_PAGE},after:{after},{order})"
+            f"{{pageInfo{{hasNextPage endCursor}} nodes{{{RELEASE}}}}}}}}}",
+        )
+        if not data.get("r"):
+            break
+        releases = data["r"]["releases"]
+        found += releases["nodes"]
+        missing -= {
+            prefix
+            for prefix in missing
+            for release in releases["nodes"]
+            if is_stable(release) and release["tagName"].startswith(prefix)
+        }
+        if not missing or not releases["pageInfo"]["hasNextPage"]:
+            break
+        after = json.dumps(releases["pageInfo"]["endCursor"])
+    return found
+
+
+def query_or_split(token, names):
     try:
         for wait in (60, 120, 0):
             try:
-                return query(token, names, streams)
+                return query(token, names)
             except urllib.error.HTTPError as error:
                 # Too fast, not too much: smaller questions would make it worse.
                 if error.code not in (403, 429) or not wait:
@@ -143,21 +174,19 @@ def query_or_split(token, names, streams):
         if error.code in (401, 403, 429):
             raise SystemExit(f"GitHub refuses: {error}") from error
         if len(names) > 1:
-            return split(token, names, streams)
+            return split(token, names)
         print(f"skipped {names[0][1]}: {error}", file=sys.stderr)
         return {}
     except (OSError, RuntimeError, ValueError) as error:
         if len(names) == 1:
             print(f"skipped {names[0][1]}: {error}", file=sys.stderr)
             return {}
-        return split(token, names, streams)
+        return split(token, names)
 
 
-def split(token, names, streams):
+def split(token, names):
     middle = len(names) // 2
-    return query_or_split(token, names[:middle], streams) | query_or_split(
-        token, names[middle:], streams
-    )
+    return query_or_split(token, names[:middle]) | query_or_split(token, names[middle:])
 
 
 def keep_unanswered(index, previous, nodes):
@@ -181,8 +210,11 @@ def main():
     batches = [pending[start : start + BATCH] for start in range(0, len(pending), BATCH)]
     nodes = {}
     with ThreadPoolExecutor(PARALLEL) as pool:
-        for answer in pool.map(lambda batch: query_or_split(token, batch, streams), batches):
+        for answer in pool.map(lambda batch: query_or_split(token, batch), batches):
             nodes |= answer
+    for key, prefixes in streams.items():
+        if nodes.get(key):
+            nodes[key]["releases"] = {"nodes": stream_releases(token, names[key], prefixes)}
     index = collect(nodes, streams)
     if os.path.exists("releases.json"):
         with open("releases.json", encoding="utf-8") as file:

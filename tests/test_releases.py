@@ -50,6 +50,20 @@ class ReleasesTest(unittest.TestCase):
         self.assertEqual(index["repos"], {"a/silent": old})
         self.assertEqual(index["streams"], {"a/silent|x/": old})
 
+    def test_old_streams_are_looked_for_on_later_pages(self):
+        pages = [[release("x/9", "x.zip")], [release("y/1", "y.zip")], [release("z/1", "z.zip")]]
+        asked = []
+
+        def ask(_token, text):
+            number = len(asked)
+            asked.append(text)
+            info = {"hasNextPage": number < 2, "endCursor": f"c{number}"}
+            return {"r": {"releases": {"pageInfo": info, "nodes": pages[number]}}}
+
+        found = releases.stream_releases("", "a/b", {"x/", "y/"}, ask)
+        self.assertEqual([r["tagName"] for r in found], ["x/9", "y/1"])
+        self.assertIn('after:"c0"', asked[1])
+
     def test_every_source_is_collected_once(self):
         rows = [{"full_name": "A/B", "release_tag_prefix": "x/"}, {"full_name": "a/b"}]
         extra = {"sources": {"one": {"github": "C/D"}, "two": {"wowi": 1}}}
