@@ -11,7 +11,7 @@ from cataloguer import (
     ReleaseAsset,
     ReleaseInfo,
     RepositoryInfo,
-    _asset_pattern_matches,
+    asset_pattern_matches,
     _graphql_repositories,
     _projects_from_graphql,
     analyse_addon_zip,
@@ -186,7 +186,7 @@ class CatalogueRowsTest(unittest.TestCase):
         self.assertEqual(old.id, new.id)
         self.assertEqual(old.asset_name_pattern, "Polestar-*.zip")
         self.assertEqual(old.asset_name_pattern, new.asset_name_pattern)
-        self.assertTrue(_asset_pattern_matches(old.asset_name_pattern, "Polestar-0.2.7.zip"))
+        self.assertTrue(asset_pattern_matches(old.asset_name_pattern, "Polestar-0.2.7.zip"))
 
 
 class ReleaseDiscoveryTest(unittest.IsolatedAsyncioTestCase):
@@ -286,7 +286,7 @@ class ReleaseDiscoveryTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(url, asset.download_url)
             self.assertEqual(expire_after, 0)
             start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
-            response = AsyncMock(status=206)
+            response = AsyncMock(status=206, url=url)
             response.read.return_value = contents[start : end + 1]
             yield response
 
@@ -372,8 +372,8 @@ class ReleaseDiscoveryTest(unittest.IsolatedAsyncioTestCase):
 
         client = AsyncMock()
         client.post = post
-        with self.assertRaisesRegex(RuntimeError, "Incomplete release history for owner/pack"):
-            await _graphql_repositories(client, ["owner/pack"])
+        # It does not stop the others, and keeps the rows that it has.
+        self.assertEqual(await _graphql_repositories(client, ["owner/pack"]), [])
 
 
 if __name__ == "__main__":

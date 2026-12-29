@@ -7,6 +7,7 @@ import io
 import json
 import re
 import struct
+import time
 import zlib
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import (
@@ -166,7 +167,7 @@ INTERFACE_RANGES_TO_FLAVORS = {
     range(4_04_00, 5_00_00): ReleaseJsonFlavor.cata,
     range(5_00_00, 5_05_00): ReleaseJsonFlavor.mainline,
     range(5_05_00, 6_00_00): ReleaseJsonFlavor.mists,
-    range(6_00_00, 12_00_00): ReleaseJsonFlavor.mainline,
+    range(6_00_00, 16_00_00): ReleaseJsonFlavor.mainline,
 }
 
 
@@ -377,7 +378,7 @@ def _display_words(value: str) -> str:
     return f"{words} (All)" if value.lower().endswith("-audio") else words
 
 
-def _asset_pattern_matches(pattern: str, name: str) -> bool:
+def asset_pattern_matches(pattern: str, name: str) -> bool:
     first, separator, second = pattern.lower().partition("*")
     if not separator:
         return name.lower() == first
@@ -410,7 +411,7 @@ def _version_free_asset_pattern(release: ReleaseInfo, asset: ReleaseAsset) -> st
         if not match:
             continue
         pattern = asset.name[: match.start()] + "*" + asset.name[match.end() :]
-        if sum(_asset_pattern_matches(pattern, name) for name in zip_names) == 1:
+        if sum(asset_pattern_matches(pattern, name) for name in zip_names) == 1:
             return pattern
     logger.warning(
         "release asset needs an exact versioned selector",
@@ -525,41 +526,78 @@ def _selected_releases(releases: Sequence[ReleaseInfo]) -> list[ReleaseInfo]:
     return selected
 
 
-async def _range_bytes(get: _Get, url: str, start: int, end: int) -> bytes:
+def _excluded(full_name: str) -> bool:
+    return any(
+        full_name.startswith(entry) if entry.endswith("/") else full_name == entry
+        for entry in REPO_EXCLUDES
+    )
+
+
+def _described(error: BaseException) -> str:
+    """Without the address, which can be signed: anyone can read the log."""
+    if isinstance(error, aiohttp.ClientResponseError):
+        return f"HTTP {error.status}"
+    if isinstance(error, (aiohttp.ClientError, OSError)):
+        return type(error).__name__
+    return str(error)
+
+
+async def _range_bytes(
+    get: _Get, url: str | URL, start: int, end: int
+) -> tuple[bytes, URL]:
+    """The bytes, and the address that they really came from."""
     async with get(
         url, headers={"Range": f"bytes={start}-{end}"}, expire_after=0
     ) as response:
         if response.status == 206:
-            return await response.read()
+            return await response.read(), response.url
         if response.status == 200 and response.content_length is not None:
             if response.content_length <= 8 * 1024 * 1024:
                 body = await response.read()
-                return body[start : end + 1]
-        raise ValueError(f"asset server ignored bounded range for {url}")  # noqa: TRY003
+                return body[start : end + 1], response.url
+        raise ValueError("asset server ignored bounded range")  # noqa: TRY003
+
+
+# Extra fields of a local header can be longer than those in the directory.
+_LOCAL_HEADER_SLACK = 512
+_NEARBY = 64 * 1024
 
 
 async def _analyse_remote_zip(get: _Get, asset: ReleaseAsset) -> ArchiveAnalysis | None:
+    """Reads the TOC files only. github.com refuses many requests at a time, so
+    it is asked once, and everything else comes from where it redirects to.
+
+    None: the file was read and has no add-on. ValueError: it could not be read,
+    which says nothing about the add-on."""
     if asset.size <= 0:
-        return None
-    tail_size = min(asset.size, 128 * 1024)
-    tail = await _range_bytes(get, asset.download_url, asset.size - tail_size, asset.size - 1)
+        raise ValueError("empty file")  # noqa: TRY003
+    tail_start = max(0, asset.size - 128 * 1024)
+    tail, url = await _range_bytes(get, asset.download_url, tail_start, asset.size - 1)
     marker = tail.rfind(b"PK\x05\x06")
     if marker < 0 or len(tail) - marker < 22:
-        return None
+        raise ValueError("not a ZIP file")  # noqa: TRY003
     _, _, _, _, entries, central_size, central_offset, _ = struct.unpack_from(
         "<4s4H2IH", tail, marker
     )
-    if not entries or central_size > 16 * 1024 * 1024:
+    if not entries:
         return None
-    central = await _range_bytes(
-        get, asset.download_url, central_offset, central_offset + central_size - 1
-    )
-    members: list[tuple[str, int, int, int]] = []
+    if central_size > 16 * 1024 * 1024:
+        raise ValueError("directory of the ZIP file is too large")  # noqa: TRY003
+    if central_offset >= tail_start:
+        central = tail[central_offset - tail_start :][:central_size]
+    else:
+        central, _ = await _range_bytes(
+            get, url, central_offset, central_offset + central_size - 1
+        )
+    if len(central) != central_size:
+        raise ValueError("directory of the ZIP file is incomplete")  # noqa: TRY003
+    # name, offset, compression, compressed size, end of what is read for it
+    members: list[tuple[str, int, int, int, int]] = []
     cursor = 0
-    while cursor + 46 <= len(central):
+    for _ in range(entries):
+        if central[cursor : cursor + 4] != b"PK\x01\x02" or cursor + 46 > len(central):
+            raise ValueError("directory of the ZIP file is damaged")  # noqa: TRY003
         values = struct.unpack_from("<4s6H3I5H2I", central, cursor)
-        if values[0] != b"PK\x01\x02":
-            break
         compression, compressed_size = values[4], values[8]
         name_length, extra_length, comment_length, local_offset = (
             values[10],
@@ -570,21 +608,38 @@ async def _analyse_remote_zip(get: _Get, asset: ReleaseAsset) -> ArchiveAnalysis
         name_start = cursor + 46
         name = central[name_start : name_start + name_length].decode("utf-8", "replace")
         if _top_level_toc_name_pattern.fullmatch(name) and compressed_size <= 1024 * 1024:
-            members.append((name, local_offset, compression, compressed_size))
+            end = local_offset + 30 + name_length + extra_length + compressed_size
+            end = min(end + _LOCAL_HEADER_SLACK, asset.size)
+            members.append((name, local_offset, compression, compressed_size, end))
         cursor = name_start + name_length + extra_length + comment_length
+        if cursor > len(central):
+            raise ValueError("directory of the ZIP file is damaged")  # noqa: TRY003
     if not members:
         return None
+    spans: list[list[int]] = []
+    for _, start, _, _, end in sorted(members, key=lambda member: member[1]):
+        if spans and start <= spans[-1][1] + _NEARBY:
+            spans[-1][1] = max(spans[-1][1], end)
+        else:
+            spans.append([start, end])
+    blocks = [
+        (start, (await _range_bytes(get, url, start, end - 1))[0]) for start, end in spans
+    ]
     toc_files: list[tuple[str, str]] = []
-    for name, local_offset, compression, compressed_size in members:
-        header = await _range_bytes(get, asset.download_url, local_offset, local_offset + 29)
-        if len(header) != 30 or header[:4] != b"PK\x03\x04":
-            return None
-        local = struct.unpack("<4s5H3I2H", header)
-        name_length, extra_length = local[9], local[10]
-        data_start = local_offset + 30 + name_length + extra_length
-        payload = await _range_bytes(
-            get, asset.download_url, data_start, data_start + compressed_size - 1
+    for name, local_offset, compression, compressed_size, _ in members:
+        block_start, block = max(
+            (block for block in blocks if block[0] <= local_offset), key=lambda block: block[0]
         )
+        header = block[local_offset - block_start :][:30]
+        if len(header) != 30 or header[:4] != b"PK\x03\x04":
+            raise ValueError("ZIP file is damaged")  # noqa: TRY003
+        local = struct.unpack("<4s5H3I2H", header)
+        data_start = local_offset + 30 + local[9] + local[10]
+        payload = block[data_start - block_start :][:compressed_size]
+        if len(payload) != compressed_size:
+            payload, _ = await _range_bytes(
+                get, url, data_start, data_start + compressed_size - 1
+            )
         if compression == 0:
             decoded = payload
         elif compression == 8:
@@ -606,10 +661,47 @@ def addon_zip_bytes(files: Sequence[tuple[str, str]]) -> bytes:
     return output.getvalue()
 
 
+async def _graphql(
+    client: aiohttp.ClientSession, body: Mapping[str, Any]
+) -> tuple[int | None, dict[str, Any]]:
+    """Asks again after a lost connection, and after the wait that a limit asks
+    for: a smaller question would only make that worse. No status: no answer."""
+    for attempt in range(5):
+        limited, wait = False, min(5 * 2**attempt, _MAX_WAIT)
+        try:
+            async with client.post("https://api.github.com/graphql", json=body) as response:
+                status = response.status
+                if status == 200:
+                    payload = await response.json()
+                    if not any(e.get("type") == "RATE_LIMITED" for e in payload.get("errors", ())):
+                        return status, payload
+                elif status not in {403, 429}:
+                    return status, {}
+                limited, wait = True, _limited_for(response.headers, attempt)
+        except (aiohttp.ClientError, TimeoutError) as error:
+            logger.info(f"GitHub did not answer: {_described(error)}")
+        if attempt < 4:
+            logger.info(f"asking GitHub again in {wait:.0f}s")
+            await asyncio.sleep(wait)
+    if limited:
+        message = "GitHub's limit does not end"
+        raise RuntimeError(message)
+    return None, {}
+
+
+def _limited_for(headers: Mapping[str, str], attempt: int) -> float:
+    """An hour's allowance that is used up comes back at a given time."""
+    if headers.get("X-RateLimit-Remaining") == "0" and "X-RateLimit-Reset" in headers:
+        return min(max(int(headers["X-RateLimit-Reset"]) - time.time(), 0) + 1, 3700)
+    return _seconds_to_wait(headers.get("Retry-After"), attempt)
+
+
 async def _graphql_repositories(
     client: aiohttp.ClientSession,
     names: Sequence[str],
 ) -> list[dict[str, Any]]:
+    unanswered: list[str] = []
+
     async def query(
         batch: Sequence[str], release_count: int = 100, cursor: str | None = None
     ) -> list[tuple[dict[str, Any], int]]:
@@ -634,15 +726,22 @@ async def _graphql_repositories(
             )
         }
         variables["cursor"] = cursor
-        async with client.post(
-            "https://api.github.com/graphql",
-            json={
+        status, payload = await _graphql(
+            client,
+            {
                 "query": f"query({declarations},$cursor:String){{{fields}}}",
                 "variables": variables,
             },
-        ) as response:
-            payload = await response.json()
-        if response.status < 400 and not payload.get("errors"):
+        )
+        if status is None:
+            # One question can be too much for it. One after another: GitHub is down.
+            unanswered.append(batch[0])
+            if len(unanswered) > 10:
+                message = "GitHub does not answer"
+                raise RuntimeError(message)
+        else:
+            unanswered.clear()
+        if status is not None and status < 400 and not payload.get("errors"):
             return [(value, release_count) for value in payload["data"].values() if value]
         if len(batch) > 1:
             middle = len(batch) // 2
@@ -654,25 +753,37 @@ async def _graphql_repositories(
         if release_count > 20:
             return await query(batch, 20, cursor)
         logger.warning("GitHub GraphQL repository skipped", repository=batch[0],
-                       errors=payload.get("errors", response.status))
+                       errors=payload.get("errors", status))
         return []
 
     rows: list[dict[str, Any]] = []
     for batch_start in range(0, len(names), 5):
         for row, release_count in await query(names[batch_start : batch_start + 5]):
             releases = row["releases"]
+            complete = True
             while releases["pageInfo"]["hasNextPage"]:
                 page = await query(
                     [row["nameWithOwner"]], release_count, releases["pageInfo"]["endCursor"]
                 )
                 if not page:
-                    message = f"Incomplete release history for {row['nameWithOwner']}"
-                    raise RuntimeError(message)
+                    logger.warning(
+                        "incomplete release history; repository skipped",
+                        repository=row["nameWithOwner"],
+                    )
+                    complete = False
+                    break
                 next_row, release_count = page[0]
                 releases["nodes"].extend(next_row["releases"]["nodes"])
                 releases["pageInfo"] = next_row["releases"]["pageInfo"]
-            rows.append(row)
+            if complete:
+                rows.append(row)
     return rows
+
+
+def repository_id(row_id: str) -> str:
+    """The rows of a repository are `<id>` or `<id>:<package>`. A repository
+    keeps its id when it gets another name or owner."""
+    return row_id.split(":", 1)[0]
 
 
 async def _projects_from_graphql(
@@ -694,7 +805,7 @@ async def _projects_from_graphql(
                 logger.warning(
                     "unable to inspect add-on ZIP; preserving matching catalogue rows",
                     asset=asset.download_url,
-                    error=str(error),
+                    error=_described(error),
                 )
                 return ReleaseAsset(
                     asset.name, asset.size, asset.download_url, inspection_failed=True
@@ -750,7 +861,7 @@ async def _projects_from_graphql(
         ]
         previous = [
             project for project in existing
-            if project.full_name.lower() == repo.full_name.lower()
+            if repository_id(project.id) == str(repo.id)
         ]
         if failed:
             # Missing ZIPs do not prove there are distinct packages: a failed
@@ -769,17 +880,35 @@ async def _projects_from_graphql(
                     if cached is not None else project
                 )
             projects = stable
+
+        def unreadable(prefix: str | None) -> set[str]:
+            return {
+                name
+                for tag, name in failed
+                if (tag.startswith(prefix) if prefix else not _STREAM_TAG.match(tag))
+            }
+
+        def is_for(project: Project, name: str) -> bool:
+            return bool(project.asset_name_pattern) and asset_pattern_matches(
+                project.asset_name_pattern or "", name
+            )
+
         for project in previous:
             # Retain only the unavailable asset's last known metadata, not stale
-            # rows for other streams/assets. Legacy rows cannot identify an asset.
-            if project.asset_name_pattern and any(
-                (
-                    tag.startswith(project.release_tag_prefix)
-                    if project.release_tag_prefix
-                    else not _STREAM_TAG.match(tag)
-                )
-                and _asset_pattern_matches(project.asset_name_pattern, name)
-                for tag, name in failed
+            # rows for other streams/assets. A file that no known row is for may
+            # be any of them under a new name, so then all of the stream stay.
+            names = unreadable(project.release_tag_prefix)
+            if names and not project.asset_name_pattern and not project.folders:
+                # From before rows said which file they are for: what was read
+                # may be the same add-on, so nothing changes until all can be.
+                projects = {row for row in projects if row.release_tag_prefix is not None}
+                projects.add(project)
+                continue
+            siblings = [
+                row for row in previous if row.release_tag_prefix == project.release_tag_prefix
+            ]
+            if any(is_for(project, name) for name in names) or any(
+                not any(is_for(row, name) for row in siblings) for name in names
             ):
                 if not any(
                     row.id == project.id or (
@@ -789,8 +918,6 @@ async def _projects_from_graphql(
                     for row in projects
                 ):
                     projects.add(project)
-            elif failed and not projects and not project.asset_name_pattern:
-                projects.add(project)
         return projects
 
     output: set[Project] = set()
@@ -1016,54 +1143,103 @@ async def _make_http_client(token: str):
             )
         )
 
-        @asynccontextmanager
-        async def get(url: str | URL, **kwargs: Any):
-            for _ in range(5):
-                async with client.get(url, **kwargs) as response:
-                    logger.debug(
-                        f"fetching {response.url}"
-                        + (
-                            f"\n\t{response.headers['X-RateLimit-Remaining'] or '?'} requests"
-                            " remaining"
-                            if "X-RateLimit-Remaining" in response.headers
-                            else ""
-                        )
-                    )
-
-                    if response.status == 403:
-                        logger.error(await response.text())
-
-                        sleep_until_header = response.headers.get("X-RateLimit-Reset")
-                        if sleep_until_header:
-                            sleep_until = dt.datetime.fromtimestamp(  # noqa: DTZ006
-                                int(response.headers["X-RateLimit-Reset"])
-                            )
-                            sleep_for = max(
-                                0,
-                                (sleep_until - dt.datetime.now()).total_seconds(),  # noqa: DTZ005
-                            )
-                            logger.info(
-                                "rate limited after"
-                                f" {response.headers['X-RateLimit-Used']} requests, sleeping"
-                                f" until {sleep_until.time().isoformat()} for"
-                                f" ({sleep_for} + 1)s"
-                            )
-                            await asyncio.sleep(sleep_for + 1)
-
-                    elif response.status != 404 and not response.ok:
-                        logger.debug(
-                            f"request errored with status {response.status}; sleeping for 3s"
-                        )
-                        await asyncio.sleep(3)
-                        continue
-
-                    else:
-                        yield response
-                        break
-            else:
-                response.raise_for_status()  # pyright: ignore[reportPossiblyUnboundVariable]
-
+        # Where release files are kept. The token is not theirs to see.
+        plain = await exit_stack.enter_async_context(
+            aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit_per_host=8),
+                headers={"User-Agent": USER_AGENT},
+                timeout=aiohttp.ClientTimeout(sock_connect=10, sock_read=10),
+            )
+        )
+        get = _make_get(client, plain)
         yield (client, get)
+
+
+_MAX_WAIT = 120
+
+
+def _seconds_to_wait(header: str | None, attempt: int) -> float:
+    """What the server asks for, else longer every time."""
+    if header and header.strip().isdigit():
+        return min(int(header), _MAX_WAIT)
+    return min(5 * 2**attempt, _MAX_WAIT)
+
+
+def _make_get(client: aiohttp.ClientSession, plain: aiohttp.ClientSession):
+    # Until when a host wants to be left alone: all requests to it wait.
+    paused: dict[str | None, float] = {}
+
+    @asynccontextmanager
+    async def get(url: str | URL, **kwargs: Any):
+        host = URL(url).host
+        # A redirect leads to another host, which can be the busy one.
+        hosts = {host}
+        session = client
+        if host not in {"github.com", "api.github.com"}:
+            session = plain
+            kwargs.pop("expire_after", None)
+        for attempt in range(6):
+            while (  # noqa: ASYNC110
+                delay := max(paused.get(name, 0) for name in hosts) - time.monotonic()
+            ) > 0:
+                await asyncio.sleep(delay)
+            async with session.get(url, **kwargs) as response:
+                logger.debug(
+                    f"fetching {response.url.with_query(None)}"
+                    + (
+                        f"\n\t{response.headers['X-RateLimit-Remaining'] or '?'} requests"
+                        " remaining"
+                        if "X-RateLimit-Remaining" in response.headers
+                        else ""
+                    )
+                )
+
+                if response.status == 403 and response.url.host != "api.github.com":
+                    # An address that is no longer valid: asking again is no use.
+                    response.raise_for_status()
+
+                elif response.status == 403 and "Retry-After" not in response.headers:
+                    logger.error(await response.text())
+
+                    sleep_until_header = response.headers.get("X-RateLimit-Reset")
+                    if sleep_until_header:
+                        sleep_until = dt.datetime.fromtimestamp(  # noqa: DTZ006
+                            int(response.headers["X-RateLimit-Reset"])
+                        )
+                        sleep_for = max(
+                            0,
+                            (sleep_until - dt.datetime.now()).total_seconds(),  # noqa: DTZ005
+                        )
+                        logger.info(
+                            "rate limited after"
+                            f" {response.headers['X-RateLimit-Used']} requests, sleeping"
+                            f" until {sleep_until.time().isoformat()} for"
+                            f" ({sleep_for} + 1)s"
+                        )
+                        await asyncio.sleep(sleep_for + 1)
+
+                elif response.status in {403, 429, 503}:
+                    wait = _seconds_to_wait(response.headers.get("Retry-After"), attempt)
+                    busy = response.url.host
+                    logger.info(f"{busy} is busy; waiting {wait}s")
+                    paused[busy] = max(paused.get(busy, 0), time.monotonic() + wait)
+                    hosts.add(busy)
+                    continue
+
+                elif response.status != 404 and not response.ok:
+                    logger.debug(
+                        f"request errored with status {response.status}; sleeping for 3s"
+                    )
+                    await asyncio.sleep(3)
+                    continue
+
+                else:
+                    yield response
+                    break
+        else:
+            response.raise_for_status()  # pyright: ignore[reportPossiblyUnboundVariable]
+
+    return get
 
 
 async def get_projects(
@@ -1074,7 +1250,10 @@ async def get_projects(
     search_params: Sequence[tuple[Literal["code", "repositories", "user_repositories"], str]]
     | None = None,
     since: dt.datetime | None = None,
+    outdated: Iterable[str] = (),
 ) -> tuple[set[Project], set[str]]:
+    """The rows, and the ids and lower-case names of the repositories that
+    answered: nothing else that is known about these is still true."""
     if search_params is None:
         repository_queries = [
             "topic:wow-addon",
@@ -1124,12 +1303,21 @@ async def get_projects(
         deduped_repos = {
             r["full_name"]: r
             async for r in _find_addon_repos(get, search_params)
-            if not r["full_name"].startswith(REPO_EXCLUDES)
+            if not _excluded(r["full_name"])
         }
-        names = sorted(deduped_repos, key=str.lower)
-        graphql = await _graphql_repositories(client, names)
+        wanted = {name.lower(): name for name in deduped_repos}
+        for name in outdated:
+            if not _excluded(name):
+                wanted.setdefault(name.lower(), name)
+        names = [name for _, name in sorted(wanted.items())]
+        # One that was renamed can be asked for under both names.
+        graphql = list({
+            row["databaseId"]: row for row in await _graphql_repositories(client, names)
+        }.values())
         projects = await _projects_from_graphql(client, get, graphql, existing=existing)
-        return projects, set(names)
+        examined = {str(row["databaseId"]) for row in graphql}
+        examined |= {row["nameWithOwner"].lower() for row in graphql}
+        return projects, examined
 
 
 async def get_projects_to_prune(

@@ -33,6 +33,8 @@ jobs:
         env:
           RELEASE_JSON_ADDONS_GITHUB_TOKEN: ${{ github.token }}
         run: uv run python -m cataloguer collect --merge ${{ inputs.full && '--full' || '' }}
+      - name: Check that what extra.json refers to is still there
+        run: python3 tests/test_releases.py
       - name: Commit refreshed catalogue
         run: |
           if git diff --quiet -- addons.csv catalogue-state.json; then
@@ -42,4 +44,5 @@ jobs:
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           git add addons.csv catalogue-state.json
           git commit -m "Refresh add-on catalogue"
+          git pull --rebase
           git push

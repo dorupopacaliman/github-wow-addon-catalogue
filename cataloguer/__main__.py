@@ -15,9 +15,19 @@ from typing import TYPE_CHECKING
 
 import structlog
 
-from . import PROJECT_FIELD_NAMES, Project, get_projects, get_projects_to_prune
+from . import (
+    PROJECT_FIELD_NAMES,
+    Project,
+    asset_pattern_matches,
+    get_projects,
+    get_projects_to_prune,
+    repository_id,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+    from typing import Any
+
     from _typeshed import OpenTextMode
 
 
@@ -47,6 +57,9 @@ def main():
     )
     collect_parser.add_argument(
         "--state", default="catalogue-state.json", help="incremental refresh state"
+    )
+    collect_parser.add_argument(
+        "--releases", default="releases.json", help="latest releases, to find outdated rows"
     )
     collect_parser.add_argument(
         "--search-user",
@@ -79,6 +92,34 @@ def _with_outcsv(outcsv: str, mode: OpenTextMode = "r"):
         yield file
 
 
+# GitHub allows a job a thousand points an hour, and a repository costs about one.
+OUTDATED_PER_RUN = 400
+
+
+def outdated_repositories(
+    rows: Iterable[Mapping[str, str]], releases: Mapping[str, Any]
+) -> list[str]:
+    """Those whose row is not about their latest release. Searching does not
+    find all of them, and a ZIP file that could not be read is tried again this
+    way. The rows for Forever come first, then those that waited longest."""
+    outdated: dict[str, tuple[bool, str]] = {}
+    for row in rows:
+        name, prefix = row["full_name"].lower(), row.get("release_tag_prefix")
+        entry = (
+            releases["streams"].get(f"{name}|{prefix}") if prefix else releases["repos"].get(name)
+        )
+        if not entry:
+            continue
+        pattern = row.get("asset_name_pattern")
+        renamed = pattern and not any(
+            asset_pattern_matches(pattern, asset) for asset in entry["assets"]
+        )
+        if renamed or entry.get("date", "") > row["last_updated"][:10]:
+            order = ("forever" not in row["flavors"].split(","), row["last_seen"])
+            outdated[row["full_name"]] = min(order, outdated.get(row["full_name"], order))
+    return sorted(outdated, key=lambda name: (outdated[name], name))
+
+
 def _collect(args: argparse.Namespace):
     search_users: list[str] = args.search_users
     if args.merge:
@@ -98,6 +139,14 @@ def _collect(args: argparse.Namespace):
         except (FileNotFoundError, KeyError, TypeError, ValueError, json.JSONDecodeError):
             pass
 
+    outdated: list[str] = []
+    if not search_users:
+        try:
+            with open(args.releases, encoding="utf-8") as releases_file:
+                outdated = outdated_repositories(rows.values(), json.load(releases_file))
+        except FileNotFoundError:
+            pass
+
     projects, examined = asyncio.run(
         get_projects(
             token=os.environ["RELEASE_JSON_ADDONS_GITHUB_TOKEN"],
@@ -107,11 +156,13 @@ def _collect(args: argparse.Namespace):
             if search_users
             else None,
             since=since,
+            outdated=outdated[:OUTDATED_PER_RUN],
         )
     )
-    examined_lower = {name.lower() for name in examined}
     rows = {
-        key: row for key, row in rows.items() if row["full_name"].lower() not in examined_lower
+        key: row
+        for key, row in rows.items()
+        if repository_id(key) not in examined and row["full_name"].lower() not in examined
     }
     rows |= {(row := project.to_csv_row())["id"]: row for project in projects}
     for row in rows.values():

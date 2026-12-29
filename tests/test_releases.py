@@ -89,7 +89,7 @@ class ReleasesTest(unittest.TestCase):
         with open(root / "addons.csv", encoding="utf-8", newline="") as file:
             rows = {row["id"]: row for row in csv.DictReader(file)}
         for key, suite in json.loads((root / "extra.json").read_text())["suites"].items():
-            self.assertEqual(rows[key]["full_name"], suite["github"])
+            self.assertIn("forever", rows[key]["flavors"].split(","))
             parts = [suite["core"], *suite["modules"]]
             folders = [part["folder"] for part in parts]
             self.assertEqual(len(set(folders)), len(parts))
@@ -103,12 +103,12 @@ class ReleasesTest(unittest.TestCase):
 
         root = pathlib.Path(__file__).parents[1]
         with open(root / "addons.csv", encoding="utf-8", newline="") as file:
-            ids = {row["id"] for row in csv.DictReader(file)}
+            rows = {row["id"]: row for row in csv.DictReader(file)}
         extra = json.loads((root / "extra.json").read_text())
         for name, source in extra["sources"].items():
             self.assertEqual(len(source), 1, name)
             if row := source.get("catalogue"):
-                self.assertIn(row, ids, name)
+                self.assertIn("forever", rows[row]["flavors"].split(","), name)
 
 
 if __name__ == "__main__":

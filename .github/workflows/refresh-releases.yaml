@@ -18,8 +18,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Test
-        run: python3 tests/test_releases.py
       - name: Collect the latest release of every repository
         env:
           GITHUB_TOKEN: ${{ github.token }}

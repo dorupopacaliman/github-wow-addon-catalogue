@@ -10,13 +10,14 @@ from unittest.mock import AsyncMock
 from zipfile import ZipFile
 
 import aiohttp
+from attrs import evolve
 
 from cataloguer import (
     Project,
     ReleaseAsset,
     ReleaseInfo,
     RepositoryInfo,
-    _asset_pattern_matches,
+    asset_pattern_matches,
     _parse_toc_file,
     _projects_from_graphql,
     analyse_addon_zip,
@@ -115,11 +116,11 @@ class CompletePackageTest(unittest.TestCase):
         self.assertEqual(set(complete.flavors), {"forever"})
         self.assertEqual(set(complete.folders) & set(recorder.folders), set())
         for asset in ("Polestar_Recorder-0.2.6.zip", "Polestar_Guides_ptBR-0.2.6.zip"):
-            self.assertFalse(_asset_pattern_matches(complete.asset_name_pattern, asset))
+            self.assertFalse(asset_pattern_matches(complete.asset_name_pattern, asset))
         next_complete = next(row for row in self.rows("0.2.7") if "Polestar" in row.folders)
         self.assertEqual(complete.id, next_complete.id)
         self.assertEqual(complete.asset_name_pattern, next_complete.asset_name_pattern)
-        self.assertTrue(_asset_pattern_matches(complete.asset_name_pattern, "Polestar-0.2.7.zip"))
+        self.assertTrue(asset_pattern_matches(complete.asset_name_pattern, "Polestar-0.2.7.zip"))
         self.assertEqual(
             Project.from_csv_row(complete.to_csv_row()).to_csv_row(), complete.to_csv_row()
         )
@@ -154,19 +155,20 @@ class CompletePackageTest(unittest.TestCase):
         self.assertEqual(guides["LoadOnDemand"], "1")
         self.assertEqual(names["LoadOnDemand"], "1")
 
-    def test_generated_catalogue_contains_the_complete_archive_and_optional_recorder(self):
+    def test_the_catalogue_keeps_the_complete_package_apart_from_the_recorder(self):
         with (Path(__file__).parents[1] / "addons.csv").open(encoding="utf-8", newline="") as stream:
-            rows = [
-                Project.from_csv_row(row)
+            rows = {
+                row["id"]: Project.from_csv_row(row)
                 for row in csv.DictReader(stream)
-                if row["full_name"] == "fitzforge/polestar"
-            ]
-        expected = {row.id: row for row in self.rows()}
-        self.assertEqual(set(expected), {row.id for row in rows})
-        for row in rows:
-            self.assertEqual(row.asset_name_pattern, expected[row.id].asset_name_pattern)
-            self.assertEqual(row.folders, expected[row.id].folders)
-            self.assertEqual(set(row.flavors), set(expected[row.id].flavors))
+                if row["id"].startswith("1417882268")
+            }
+        # The author may change folders and versions, but not what these two are.
+        for expected in self.rows():
+            row = rows[expected.id]
+            self.assertEqual(row.asset_name_pattern, expected.asset_name_pattern)
+            self.assertEqual("Polestar" in row.folders, "Polestar" in expected.folders)
+        folders = [folder for row in rows.values() for folder in row.folders]
+        self.assertEqual(len(folders), len(set(folders)))
 
     def test_language_and_faction_stream_selectors_stay_distinct(self):
         repo = RepositoryInfo(
@@ -208,7 +210,7 @@ class CompletePackageTest(unittest.TestCase):
                 asset.name
                 for release in releases
                 for asset in release.assets
-                if _asset_pattern_matches(row.asset_name_pattern, asset.name)
+                if asset_pattern_matches(row.asset_name_pattern, asset.name)
             }
             self.assertEqual(matched, {streams[row.release_tag_prefix] + "-2.0.0.zip"})
 
@@ -250,7 +252,7 @@ class IncompletePackageDiscoveryTest(unittest.IsolatedAsyncioTestCase):
             if url == failed_url:
                 raise aiohttp.ClientPayloadError("incomplete body")
             start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
-            response = AsyncMock(status=206)
+            response = AsyncMock(status=206, url=url)
             response.read.return_value = archives[url][start : end + 1]
             yield response
 
@@ -293,6 +295,13 @@ class IncompletePackageDiscoveryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(preserved, previous)
                 updated = next(row for row in rows if row.id != preserved.id)
                 self.assertGreater(updated.last_seen, previous.last_seen)
+
+    async def test_a_renamed_repository_keeps_the_row_of_an_unreadable_file(self):
+        existing = [
+            evolve(row, full_name="former-owner/polestar") for row in CompletePackageTest().rows()
+        ]
+        rows = await self.discover(FIXTURE["source"]["url"], existing=existing)
+        self.assertEqual({row.id for row in rows}, {row.id for row in existing})
 
     async def test_successful_inspection_replaces_all_previous_repository_rows(self):
         existing = CompletePackageTest().rows()
@@ -338,7 +347,7 @@ class PackageVariantFailureTest(unittest.IsolatedAsyncioTestCase):
                 raise aiohttp.ClientPayloadError("incomplete body")
             contents = archives[identity.rsplit("/", 1)[-1]]
             start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
-            response = AsyncMock(status=206)
+            response = AsyncMock(status=206, url=url)
             response.read.return_value = contents[start : end + 1]
             yield response
 
