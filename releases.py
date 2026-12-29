@@ -30,7 +30,7 @@ BUILT_IN = (
     "Xruptor/XanChat",
 )
 RELEASE = (
-    "tagName isDraft isPrerelease "
+    "tagName isDraft isPrerelease publishedAt "
     "releaseAssets(first:100){totalCount nodes{name downloadUrl}}"
 )
 
@@ -78,7 +78,11 @@ def release_entry(release):
     # An incomplete list could hide the right file, so leave it to the API.
     if not names or assets["totalCount"] > len(assets["nodes"]) or len(names) > MAX_ASSETS:
         return None
-    return {"tag": release["tagName"], "assets": sorted(names)}
+    entry = {"tag": release["tagName"], "assets": sorted(names)}
+    # The day is enough for "last update". An older reader skips the field.
+    if published := release.get("publishedAt"):
+        entry["date"] = published[:10]
+    return entry
 
 
 def collect(nodes, streams):

@@ -33,7 +33,7 @@ optional recorder into the repository's base add-on.
 
 ## Latest releases and extra sources
 
-`releases.json` has the latest release (tag and ZIP names) of every repository
+`releases.json` has the latest release (tag, day and ZIP names) of every repository
 in the catalogue. `releases.py` refreshes it every four hours. Forever Launcher
 compares its tag with the one github.com shows and downloads the file directly,
 so checking for updates does not use GitHub's API, which allows only 60 requests

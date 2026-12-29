@@ -21,6 +21,9 @@ class ReleasesTest(unittest.TestCase):
     def test_keeps_zip_files_and_release_json_of_complete_releases(self):
         entry = releases.release_entry(release("v1", "b.zip", "a.zip", "release.json", "a.txt"))
         self.assertEqual(entry, {"tag": "v1", "assets": ["a.zip", "b.zip", "release.json"]})
+        published = release("v1", "a.zip") | {"publishedAt": "2026-12-21T19:58:00Z"}
+        self.assertEqual(releases.release_entry(published)["date"], "2026-12-21")
+        self.assertIn("publishedAt", releases.RELEASE)
         self.assertIsNone(releases.release_entry(release("v1", "a.zip", total=101)))
         self.assertIsNone(releases.release_entry(release("v1", "a.txt")))
         self.assertIsNone(releases.release_entry(None))
