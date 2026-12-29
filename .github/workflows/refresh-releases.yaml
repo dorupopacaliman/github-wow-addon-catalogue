@@ -17,7 +17,7 @@ jobs:
   releases:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Collect the latest release of every repository
         env:
           GITHUB_TOKEN: ${{ github.token }}

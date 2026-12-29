@@ -20,7 +20,6 @@ from . import (
     Project,
     asset_pattern_matches,
     get_projects,
-    get_projects_to_prune,
     repository_id,
 )
 
@@ -68,12 +67,6 @@ def main():
         help="collect add-ons of a specific GitHub user",
     )
     collect_parser.set_defaults(func=_collect)
-
-    prune_or_update_parser = cmd_parsers.add_parser("prune-or-update", parents=[csv_parser])
-    prune_or_update_parser.add_argument(
-        "--older-than", required=True, type=int, help="time delta in days"
-    )
-    prune_or_update_parser.set_defaults(func=_prune_or_update)
 
     find_duplicates_parser = cmd_parsers.add_parser("find-duplicates", parents=[csv_parser])
     find_duplicates_parser.set_defaults(func=_find_duplicates)
@@ -181,33 +174,6 @@ def _collect(args: argparse.Namespace):
             json.dump({"last_run": dt.datetime.now(dt.UTC).isoformat()}, state_file)
             state_file.write("\n")
         os.replace(temporary, args.state)
-
-
-def _prune_or_update(args: argparse.Namespace):
-    with _with_outcsv(args.outcsv) as outcsv_file:
-        csv_reader = csv.DictReader(outcsv_file)
-        projects = list(map(Project.from_csv_row, csv_reader))
-
-    most_recently_harvested = max(p.last_seen for p in projects)
-    cutoff = most_recently_harvested - dt.timedelta(days=args.older_than)
-
-    repos_to_prune = asyncio.run(
-        get_projects_to_prune(
-            token=os.environ["RELEASE_JSON_ADDONS_GITHUB_TOKEN"],
-            prune_candidates=(p.full_name for p in projects if p.last_seen < cutoff),
-        )
-    )
-
-    with _with_outcsv(args.outcsv, "w") as outcsv_file:
-        csv_writer = csv.DictWriter(outcsv_file, PROJECT_FIELD_NAMES)
-        csv_writer.writeheader()
-        csv_writer.writerows(
-            i.to_csv_row()
-            for p in projects
-            for r in (repos_to_prune.get(p.full_name),)
-            for i in (r if r is not None else p,)
-            if i is not False
-        )
 
 
 def _find_duplicates(args: argparse.Namespace):

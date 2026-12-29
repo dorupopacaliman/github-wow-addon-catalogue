@@ -1,4 +1,3 @@
-# ruff: noqa: PT009, PT027
 import asyncio
 import io
 import unittest
@@ -64,7 +63,7 @@ class ReadingTest(unittest.IsolatedAsyncioTestCase):
         asked = []
 
         @asynccontextmanager
-        async def get(url, *, headers, expire_after):
+        async def get(url, *, headers):
             asked.append(url)
             start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
             response = AsyncMock(status=206, url=FILES)
@@ -115,7 +114,7 @@ class WaitingTest(unittest.IsolatedAsyncioTestCase):
             patch.object(asyncio, "sleep", sleep),
             patch.object(cataloguer.time, "monotonic", lambda: now[0]),
         ):
-            async with _make_get(client, plain)(url, expire_after=0) as response:
+            async with _make_get(client, plain)(url) as response:
                 return response, slept
 
     async def test_waits_as_long_as_the_server_asks(self):
@@ -275,7 +274,7 @@ class UnreadableTest(unittest.IsolatedAsyncioTestCase):
         failing = set()
 
         @asynccontextmanager
-        async def get(url, *, headers, expire_after):
+        async def get(url, *, headers):
             if any(name in str(url) for name in failing):
                 raise TimeoutError
             start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))

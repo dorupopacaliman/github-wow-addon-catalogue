@@ -19,16 +19,10 @@ jobs:
   refresh:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
-      - uses: actions/cache@v4
-        with:
-          path: _http_v1
-          key: cataloguer-http-v1-${{ github.run_id }}
-          restore-keys: |
-            cataloguer-http-v1-
       - name: Collect current add-ons
         env:
           RELEASE_JSON_ADDONS_GITHUB_TOKEN: ${{ github.token }}

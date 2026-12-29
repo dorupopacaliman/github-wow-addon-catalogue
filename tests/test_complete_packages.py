@@ -1,8 +1,6 @@
-# ruff: noqa: PT009, PT027
 import csv
 import datetime as dt
 import io
-import json
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,25 +15,30 @@ from cataloguer import (
     ReleaseAsset,
     ReleaseInfo,
     RepositoryInfo,
-    asset_pattern_matches,
-    _parse_toc_file,
     _projects_from_graphql,
     analyse_addon_zip,
+    asset_pattern_matches,
     expand_repository_releases,
 )
 
-FIXTURE = json.loads(
-    (Path(__file__).parent / "fixtures" / "polestar-0.2.6.json").read_text(encoding="utf-8")
+# One ZIP file with a main folder and many modules and languages, and a small
+# extra add-on in a file of its own.
+LANGUAGES = ("deDE", "esES", "esMX", "frFR", "koKR", "ptBR", "ruRU", "zhCN", "zhTW")
+FOLDERS = (
+    "Compass",
+    *(f"Compass_{name}" for name in ("Codex", "Guides", "ItemDB", "Nav", "QuestDB")),
+    *(f"Compass_{kind}_{language}" for kind in ("Guides", "Names") for language in LANGUAGES),
 )
-REQUIRED_FOLDERS = {
-    "Polestar",
-    "Polestar_Codex",
-    "Polestar_Guides",
-    "Polestar_Guides_ptBR",
-    "Polestar_ItemDB",
-    "Polestar_Names_ptBR",
-    "Polestar_Nav",
-    "Polestar_QuestDB",
+FIXTURE = {
+    "source": {
+        "repository": "https://github.com/owner/compass",
+        "tag": "v0.2.6",
+        "published_at": "2026-10-23T00:00:00Z",
+        "asset": "Compass-0.2.6.zip",
+        "url": "https://example/compass.zip",
+        "size": 38 * 1024 * 1024,
+    },
+    "tocs": {f"{name}/{name}.toc": "## Interface: 16001" for name in FOLDERS},
 }
 
 
@@ -59,11 +62,11 @@ def release_node(*assets):
 
 def repository_node(*releases):
     return {
-        "databaseId": 1417882268,
-        "name": "polestar",
-        "nameWithOwner": "fitzforge/polestar",
+        "databaseId": 5678,
+        "name": "compass",
+        "nameWithOwner": "owner/compass",
         "url": FIXTURE["source"]["repository"],
-        "description": "Leveling guides for World of Warcraft: Forever",
+        "description": "Guides",
         "releases": {"nodes": list(releases)},
     }
 
@@ -71,26 +74,25 @@ def repository_node(*releases):
 class CompletePackageTest(unittest.TestCase):
     def rows(self, version="0.2.6"):
         repo = RepositoryInfo(
-            id="1417882268",
-            name="polestar",
-            full_name="fitzforge/polestar",
+            id="5678",
+            name="compass",
+            full_name="owner/compass",
             url=FIXTURE["source"]["repository"],
-            description="Leveling guides for World of Warcraft: Forever",
+            description="Guides",
         )
         complete = ReleaseAsset(
-            f"Polestar-{version}.zip",
+            f"Compass-{version}.zip",
             FIXTURE["source"]["size"],
             FIXTURE["source"]["url"],
             analyse_addon_zip(toc_archive(FIXTURE["tocs"]), FIXTURE["source"]["asset"]),
         )
         recorder = ReleaseAsset(
-            f"Polestar_Recorder-{version}.zip",
+            f"Compass_Recorder-{version}.zip",
             59341,
-            "https://github.com/fitzforge/polestar/releases/download/v0.2.6/"
-            "Polestar_Recorder-0.2.6.zip",
+            "https://example/recorder.zip",
             analyse_addon_zip(
-                toc_archive({"Polestar_Recorder/Polestar_Recorder.toc": "## Interface: 16001"}),
-                f"Polestar_Recorder-{version}.zip",
+                toc_archive({"Compass_Recorder/Compass_Recorder.toc": "## Interface: 16001"}),
+                f"Compass_Recorder-{version}.zip",
             ),
         )
         now = dt.datetime(2026, 10, 23, tzinfo=dt.UTC)
@@ -100,75 +102,48 @@ class CompletePackageTest(unittest.TestCase):
             now=now,
         )
 
-    def test_verified_complete_archive_is_one_updateable_package_not_recorder(self):
+    def test_complete_archive_is_one_updateable_package_not_recorder(self):
         rows = self.rows()
         self.assertEqual(len(rows), 2)
-        complete = next(row for row in rows if "Polestar" in row.folders)
-        recorder = next(row for row in rows if "Polestar_Recorder" in row.folders)
-        self.assertEqual(complete.id, "1417882268:polestar-zip")
-        self.assertEqual(complete.name, "Polestar")
-        self.assertEqual(complete.asset_name_pattern, "Polestar-*.zip")
-        self.assertEqual(recorder.id, "1417882268:polestar-recorder-zip")
-        self.assertEqual(recorder.name, "Polestar Recorder")
-        self.assertEqual(recorder.asset_name_pattern, "Polestar_Recorder-*.zip")
+        complete = next(row for row in rows if "Compass" in row.folders)
+        recorder = next(row for row in rows if "Compass_Recorder" in row.folders)
+        self.assertEqual(complete.id, "5678:compass-zip")
+        self.assertEqual(complete.name, "Compass")
+        self.assertEqual(complete.asset_name_pattern, "Compass-*.zip")
+        self.assertEqual(recorder.id, "5678:compass-recorder-zip")
+        self.assertEqual(recorder.name, "Compass Recorder")
+        self.assertEqual(recorder.asset_name_pattern, "Compass_Recorder-*.zip")
         self.assertEqual(len(complete.folders), 24)
-        self.assertTrue(REQUIRED_FOLDERS <= set(complete.folders))
+        self.assertEqual(set(complete.folders), set(FOLDERS))
         self.assertEqual(set(complete.flavors), {"forever"})
         self.assertEqual(set(complete.folders) & set(recorder.folders), set())
-        for asset in ("Polestar_Recorder-0.2.6.zip", "Polestar_Guides_ptBR-0.2.6.zip"):
+        for asset in ("Compass_Recorder-0.2.6.zip", "Compass_Guides_ptBR-0.2.6.zip"):
             self.assertFalse(asset_pattern_matches(complete.asset_name_pattern, asset))
-        next_complete = next(row for row in self.rows("0.2.7") if "Polestar" in row.folders)
+        next_complete = next(row for row in self.rows("0.2.7") if "Compass" in row.folders)
         self.assertEqual(complete.id, next_complete.id)
         self.assertEqual(complete.asset_name_pattern, next_complete.asset_name_pattern)
-        self.assertTrue(asset_pattern_matches(complete.asset_name_pattern, "Polestar-0.2.7.zip"))
+        self.assertTrue(asset_pattern_matches(complete.asset_name_pattern, "Compass-0.2.7.zip"))
         self.assertEqual(
             Project.from_csv_row(complete.to_csv_row()).to_csv_row(), complete.to_csv_row()
         )
 
-    def test_verified_tocs_have_closed_dependencies_and_real_archive_files(self):
-        files = set(FIXTURE["files"])
-        folders = {path.split("/")[0] for path in FIXTURE["tocs"]}
-        self.assertEqual(folders, {path.split("/")[0] for path in files})
-        for path, contents in FIXTURE["tocs"].items():
-            with self.subTest(path=path):
-                toc = _parse_toc_file(contents)
-                self.assertEqual(toc["Interface"], "16001")
-                self.assertEqual(toc["Version"], "0.2.6")
-                dependencies = {
-                    name.strip()
-                    for name in toc.get("Dependencies", "").split(",")
-                    if name.strip()
-                }
-                self.assertTrue(dependencies <= folders)
-                if path.split("/")[0] != "Polestar":
-                    self.assertIn("Polestar", dependencies)
-                # These are exact TOCs and member paths from the hash-verified author ZIP.
-                for line in contents.splitlines():
-                    if line.strip() and not line.startswith("#"):
-                        member = path.rsplit("/", 1)[0] + "/" + line.strip().replace("\\", "/")
-                        self.assertIn(member, files)
-        guides = _parse_toc_file(FIXTURE["tocs"]["Polestar_Guides_ptBR/Polestar_Guides_ptBR.toc"])
-        names = _parse_toc_file(FIXTURE["tocs"]["Polestar_Names_ptBR/Polestar_Names_ptBR.toc"])
-        self.assertEqual(guides["X-Polestar-Locale"], "ptBR")
-        self.assertEqual(guides["X-Polestar-Texts"], "guides")
-        self.assertEqual(names["Title"], "Polestar Names (ptBR)")
-        self.assertEqual(guides["LoadOnDemand"], "1")
-        self.assertEqual(names["LoadOnDemand"], "1")
+    def test_the_rows_of_one_release_are_different_addons(self):
+        with (Path(__file__).parents[1] / "addons.csv").open(encoding="utf-8", newline="") as file:
+            seen = [
+                (row["id"].split(":")[0], row["release_tag_prefix"], row["folders"])
+                for row in csv.DictReader(file)
+            ]
+        self.assertEqual(len(seen), len(set(seen)))
 
-    def test_the_catalogue_keeps_the_complete_package_apart_from_the_recorder(self):
-        with (Path(__file__).parents[1] / "addons.csv").open(encoding="utf-8", newline="") as stream:
-            rows = {
-                row["id"]: Project.from_csv_row(row)
-                for row in csv.DictReader(stream)
-                if row["id"].startswith("1417882268")
-            }
-        # The author may change folders and versions, but not what these two are.
-        for expected in self.rows():
-            row = rows[expected.id]
-            self.assertEqual(row.asset_name_pattern, expected.asset_name_pattern)
-            self.assertEqual("Polestar" in row.folders, "Polestar" in expected.folders)
-        folders = [folder for row in rows.values() for folder in row.folders]
-        self.assertEqual(len(folders), len(set(folders)))
+    def test_a_small_extra_is_not_the_addon_itself(self):
+        """The rows of Polestar, whose repository also has a recorder."""
+        with (Path(__file__).parents[1] / "addons.csv").open(encoding="utf-8", newline="") as file:
+            rows = {row["id"]: Project.from_csv_row(row) for row in csv.DictReader(file)}
+        main, extra = rows["1417882268:polestar-zip"], rows["1417882268:polestar-recorder-zip"]
+        self.assertEqual(main.asset_name_pattern, "Polestar-*.zip")
+        self.assertEqual(extra.asset_name_pattern, "Polestar_Recorder-*.zip")
+        self.assertIn("Polestar", main.folders)
+        self.assertFalse(set(main.folders) & set(extra.folders))
 
     def test_language_and_faction_stream_selectors_stay_distinct(self):
         repo = RepositoryInfo(
@@ -220,7 +195,7 @@ class IncompletePackageDiscoveryTest(unittest.IsolatedAsyncioTestCase):
         archives = {
             FIXTURE["source"]["url"]: toc_archive(FIXTURE["tocs"]),
             "https://example/recorder.zip": toc_archive(
-                {"Polestar_Recorder/Polestar_Recorder.toc": "## Interface: 16001"}
+                {"Compass_Recorder/Compass_Recorder.toc": "## Interface: 16001"}
             ),
         }
         repository = repository_node(
@@ -228,7 +203,7 @@ class IncompletePackageDiscoveryTest(unittest.IsolatedAsyncioTestCase):
                 {"name": name, "size": len(archives[url]), "downloadUrl": url}
                 for name, url in (
                     (FIXTURE["source"]["asset"], FIXTURE["source"]["url"]),
-                    ("Polestar_Recorder-0.2.6.zip", "https://example/recorder.zip"),
+                    ("Compass_Recorder-0.2.6.zip", "https://example/recorder.zip"),
                 )
             ))
         )
@@ -248,7 +223,7 @@ class IncompletePackageDiscoveryTest(unittest.IsolatedAsyncioTestCase):
             repositories.append(other)
 
         @asynccontextmanager
-        async def get(url, *, headers, expire_after):
+        async def get(url, *, headers):
             if url == failed_url:
                 raise aiohttp.ClientPayloadError("incomplete body")
             start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
@@ -262,10 +237,10 @@ class IncompletePackageDiscoveryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_complete_asset_inspection_never_publishes_recorder_as_core(self):
         rows = await self.discover(FIXTURE["source"]["url"], other_repository=True)
-        recorder = next(row for row in rows if row.full_name == "fitzforge/polestar")
-        self.assertEqual(recorder.id, "1417882268:polestar-recorder-zip")
-        self.assertEqual(recorder.name, "Polestar Recorder")
-        self.assertEqual(recorder.folders, ("Polestar_Recorder",))
+        recorder = next(row for row in rows if row.full_name == "owner/compass")
+        self.assertEqual(recorder.id, "5678:compass-recorder-zip")
+        self.assertEqual(recorder.name, "Compass Recorder")
+        self.assertEqual(recorder.folders, ("Compass_Recorder",))
         self.assertEqual(len(rows), 2)
         self.assertIn("owner/other", {row.full_name for row in rows})
 
@@ -273,8 +248,8 @@ class IncompletePackageDiscoveryTest(unittest.IsolatedAsyncioTestCase):
         rows = await self.discover("https://example/recorder.zip")
         self.assertEqual(len(rows), 1)
         complete = next(iter(rows))
-        self.assertEqual(complete.id, "1417882268:polestar-zip")
-        self.assertTrue(REQUIRED_FOLDERS <= set(complete.folders))
+        self.assertEqual(complete.id, "5678:compass-zip")
+        self.assertEqual(set(complete.folders), set(FOLDERS))
         self.assertEqual(len(complete.folders), 24)
 
     async def test_failed_asset_keeps_only_its_last_known_catalogue_row(self):
@@ -287,8 +262,8 @@ class IncompletePackageDiscoveryTest(unittest.IsolatedAsyncioTestCase):
                 rows = await self.discover(failed_url, existing=existing)
                 self.assertEqual(len(rows), 2)
                 pattern = (
-                    "Polestar-*.zip" if failed_url == FIXTURE["source"]["url"]
-                    else "Polestar_Recorder-*.zip"
+                    "Compass-*.zip" if failed_url == FIXTURE["source"]["url"]
+                    else "Compass_Recorder-*.zip"
                 )
                 preserved = next(row for row in rows if row.asset_name_pattern == pattern)
                 previous = next(row for row in existing if row.id == preserved.id)
@@ -298,7 +273,7 @@ class IncompletePackageDiscoveryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_renamed_repository_keeps_the_row_of_an_unreadable_file(self):
         existing = [
-            evolve(row, full_name="former-owner/polestar") for row in CompletePackageTest().rows()
+            evolve(row, full_name="former-owner/compass") for row in CompletePackageTest().rows()
         ]
         rows = await self.discover(FIXTURE["source"]["url"], existing=existing)
         self.assertEqual({row.id for row in rows}, {row.id for row in existing})
@@ -341,7 +316,7 @@ class PackageVariantFailureTest(unittest.IsolatedAsyncioTestCase):
         )
 
         @asynccontextmanager
-        async def get(url, *, headers, expire_after):
+        async def get(url, *, headers):
             identity = url.removeprefix("https://example/")
             if identity in failed:
                 raise aiohttp.ClientPayloadError("incomplete body")

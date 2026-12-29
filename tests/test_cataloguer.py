@@ -1,4 +1,3 @@
-# ruff: noqa: PT009, PT027
 import datetime as dt
 import io
 import unittest
@@ -11,10 +10,10 @@ from cataloguer import (
     ReleaseAsset,
     ReleaseInfo,
     RepositoryInfo,
-    asset_pattern_matches,
     _graphql_repositories,
     _projects_from_graphql,
     analyse_addon_zip,
+    asset_pattern_matches,
     expand_repository_releases,
 )
 
@@ -157,19 +156,19 @@ class CatalogueRowsTest(unittest.TestCase):
 
     def test_ids_and_patterns_stay_stable_across_release_versions(self):
         main_info = analyse_addon_zip(
-            addon_zip(("Polestar/Polestar.toc", "## Interface: 16001")), "Polestar.zip"
+            addon_zip(("Compass/Compass.toc", "## Interface: 16001")), "Compass.zip"
         )
         recorder_info = analyse_addon_zip(
-            addon_zip(("Polestar_Recorder/Polestar_Recorder.toc", "## Interface: 16001")),
-            "Polestar_Recorder.zip",
+            addon_zip(("Compass_Recorder/Compass_Recorder.toc", "## Interface: 16001")),
+            "Compass_Recorder.zip",
         )
 
         def rows_for(version: str):
             main = ReleaseAsset(
-                f"Polestar-{version}.zip", 10, "https://example/main", main_info
+                f"Compass-{version}.zip", 10, "https://example/main", main_info
             )
             recorder = ReleaseAsset(
-                f"Polestar_Recorder-{version}.zip",
+                f"Compass_Recorder-{version}.zip",
                 10,
                 "https://example/recorder",
                 recorder_info,
@@ -180,13 +179,13 @@ class CatalogueRowsTest(unittest.TestCase):
                 now=dt.datetime(2026, 10, 21, tzinfo=dt.UTC),
             )
 
-        old = next(row for row in rows_for("0.2.6") if row.folders == ("Polestar",))
-        new = next(row for row in rows_for("0.2.7") if row.folders == ("Polestar",))
-        self.assertEqual(old.id, "1234:polestar-zip")
+        old = next(row for row in rows_for("0.2.6") if row.folders == ("Compass",))
+        new = next(row for row in rows_for("0.2.7") if row.folders == ("Compass",))
+        self.assertEqual(old.id, "1234:compass-zip")
         self.assertEqual(old.id, new.id)
-        self.assertEqual(old.asset_name_pattern, "Polestar-*.zip")
+        self.assertEqual(old.asset_name_pattern, "Compass-*.zip")
         self.assertEqual(old.asset_name_pattern, new.asset_name_pattern)
-        self.assertTrue(asset_pattern_matches(old.asset_name_pattern, "Polestar-0.2.7.zip"))
+        self.assertTrue(asset_pattern_matches(old.asset_name_pattern, "Compass-0.2.7.zip"))
 
 
 class ReleaseDiscoveryTest(unittest.IsolatedAsyncioTestCase):
@@ -282,9 +281,8 @@ class ReleaseDiscoveryTest(unittest.IsolatedAsyncioTestCase):
         )
 
         @asynccontextmanager
-        async def get(url, *, headers, expire_after):
+        async def get(url, *, headers):
             self.assertEqual(url, asset.download_url)
-            self.assertEqual(expire_after, 0)
             start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
             response = AsyncMock(status=206, url=url)
             response.read.return_value = contents[start : end + 1]

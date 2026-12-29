@@ -4,7 +4,6 @@ import asyncio
 import datetime as dt
 import enum
 import io
-import json
 import re
 import struct
 import time
@@ -20,9 +19,8 @@ from zipfile import BadZipFile, ZipFile
 
 import aiohttp
 import structlog
-from aiohttp_client_cache.cache_control import ExpirationPatterns
 from attrs import evolve, field, fields, frozen
-from cattrs import BaseValidationError, Converter
+from cattrs import Converter
 from yarl import URL
 
 logger = structlog.get_logger()
@@ -83,17 +81,9 @@ REPO_EXCLUDES = (
 )
 
 
-USER_AGENT = "github-wow-addon-catalogue (+https://github.com/layday/github-wow-addon-catalogue)"
+USER_AGENT = "github-wow-addon-catalogue (+https://github.com/dorupopacaliman/github-wow-addon-catalogue)"
 
 _API_URL = URL("https://api.github.com/")
-
-_SEARCH_INTERVAL_HOURS = 2
-
-_CACHE_INDEFINITELY = -1
-_EXPIRE_URLS: ExpirationPatterns = {
-    f"{_API_URL.host}/search": dt.timedelta(hours=_SEARCH_INTERVAL_HOURS),
-    f"{_API_URL.host}/repos/*/releases": dt.timedelta(hours=1),
-}
 
 
 class _Get(Protocol):
@@ -111,27 +101,6 @@ class ReleaseJsonFlavor(enum.StrEnum):
     mists = "mists"
     titan = "titan"
     forever = "forever"
-
-
-@frozen
-class ReleaseJson:
-    releases: list[ReleaseJsonRelease]
-
-
-@frozen
-class ReleaseJsonRelease:
-    filename: str
-    nolib: bool
-    metadata: list[ReleaseJsonReleaseMetadata]
-
-
-@frozen
-class ReleaseJsonReleaseMetadata:
-    flavor: ReleaseJsonFlavor
-    interface: int
-
-
-_release_json_converter = Converter()
 
 
 _TOC_ALIASES = {
@@ -547,7 +516,7 @@ async def _range_bytes(
 ) -> tuple[bytes, URL]:
     """The bytes, and the address that they really came from."""
     async with get(
-        url, headers={"Range": f"bytes={start}-{end}"}, expire_after=0
+        url, headers={"Range": f"bytes={start}-{end}"}
     ) as response:
         if response.status == 206:
             return await response.read(), response.url
@@ -555,7 +524,7 @@ async def _range_bytes(
             if response.content_length <= 8 * 1024 * 1024:
                 body = await response.read()
                 return body[start : end + 1], response.url
-        raise ValueError("asset server ignored bounded range")  # noqa: TRY003
+        raise ValueError("asset server ignored bounded range")
 
 
 # Extra fields of a local header can be longer than those in the directory.
@@ -570,19 +539,19 @@ async def _analyse_remote_zip(get: _Get, asset: ReleaseAsset) -> ArchiveAnalysis
     None: the file was read and has no add-on. ValueError: it could not be read,
     which says nothing about the add-on."""
     if asset.size <= 0:
-        raise ValueError("empty file")  # noqa: TRY003
+        raise ValueError("empty file")
     tail_start = max(0, asset.size - 128 * 1024)
     tail, url = await _range_bytes(get, asset.download_url, tail_start, asset.size - 1)
     marker = tail.rfind(b"PK\x05\x06")
     if marker < 0 or len(tail) - marker < 22:
-        raise ValueError("not a ZIP file")  # noqa: TRY003
+        raise ValueError("not a ZIP file")
     _, _, _, _, entries, central_size, central_offset, _ = struct.unpack_from(
         "<4s4H2IH", tail, marker
     )
     if not entries:
         return None
     if central_size > 16 * 1024 * 1024:
-        raise ValueError("directory of the ZIP file is too large")  # noqa: TRY003
+        raise ValueError("directory of the ZIP file is too large")
     if central_offset >= tail_start:
         central = tail[central_offset - tail_start :][:central_size]
     else:
@@ -590,13 +559,13 @@ async def _analyse_remote_zip(get: _Get, asset: ReleaseAsset) -> ArchiveAnalysis
             get, url, central_offset, central_offset + central_size - 1
         )
     if len(central) != central_size:
-        raise ValueError("directory of the ZIP file is incomplete")  # noqa: TRY003
+        raise ValueError("directory of the ZIP file is incomplete")
     # name, offset, compression, compressed size, end of what is read for it
     members: list[tuple[str, int, int, int, int]] = []
     cursor = 0
     for _ in range(entries):
         if central[cursor : cursor + 4] != b"PK\x01\x02" or cursor + 46 > len(central):
-            raise ValueError("directory of the ZIP file is damaged")  # noqa: TRY003
+            raise ValueError("directory of the ZIP file is damaged")
         values = struct.unpack_from("<4s6H3I5H2I", central, cursor)
         compression, compressed_size = values[4], values[8]
         name_length, extra_length, comment_length, local_offset = (
@@ -613,7 +582,7 @@ async def _analyse_remote_zip(get: _Get, asset: ReleaseAsset) -> ArchiveAnalysis
             members.append((name, local_offset, compression, compressed_size, end))
         cursor = name_start + name_length + extra_length + comment_length
         if cursor > len(central):
-            raise ValueError("directory of the ZIP file is damaged")  # noqa: TRY003
+            raise ValueError("directory of the ZIP file is damaged")
     if not members:
         return None
     spans: list[list[int]] = []
@@ -632,7 +601,7 @@ async def _analyse_remote_zip(get: _Get, asset: ReleaseAsset) -> ArchiveAnalysis
         )
         header = block[local_offset - block_start :][:30]
         if len(header) != 30 or header[:4] != b"PK\x03\x04":
-            raise ValueError("ZIP file is damaged")  # noqa: TRY003
+            raise ValueError("ZIP file is damaged")
         local = struct.unpack("<4s5H3I2H", header)
         data_start = local_offset + 30 + local[9] + local[10]
         payload = block[data_start - block_start :][:compressed_size]
@@ -960,179 +929,11 @@ async def _find_addon_repos(
             search_url = next_url["url"]
 
 
-async def _extract_project_ids_from_toc_files(get: _Get, url: str, zip_filename: str):
-    async with get(url) as file_response:
-        file = await file_response.read()
-
-    def is_valid_toc(toc_filename: str):
-        match = _top_level_toc_name_pattern.match(toc_filename)
-        if match:
-            return zip_filename.startswith(match["name"].lstrip("!_"))
-
-    with ZipFile(io.BytesIO(file)) as addon_zip:
-        toc_files_contents = [
-            addon_zip.read(n).decode("utf-8-sig") for n in addon_zip.namelist() if is_valid_toc(n)
-        ]
-
-    if toc_files_contents:
-        tocs = (_parse_toc_file(c) for c in toc_files_contents)
-        toc_ids = (
-            (
-                t.get("X-Curse-Project-ID"),
-                t.get("X-Wago-ID"),
-                t.get("X-WoWI-ID"),
-            )
-            for t in tocs
-        )
-        toc_ids_by_source: zip[tuple[str, ...]] = zip(*toc_ids)
-        project_ids = (next(filter(None, s), None) for s in toc_ids_by_source)
-
-    else:
-        logger.warning(f"unable to find conformant TOC files in {url}")
-        project_ids = (None,) * 3
-
-    return dict(zip(("curse_id", "wago_id", "wowi_id"), project_ids))
-
-
-async def _extract_game_flavors_from_tocs(get: _Get, release_archives: Sequence[dict[str, Any]]):
-    for release_archive in release_archives:
-        async with get(release_archive["browser_download_url"]) as file_response:
-            file = await file_response.read()
-
-        with ZipFile(io.BytesIO(file)) as addon_zip:
-            toc_names = [
-                (n, _TOC_ALIASES.get(m["flavor"]))
-                for n in addon_zip.namelist()
-                for m in (_top_level_toc_name_pattern.match(n),)
-                if m
-            ]
-            yield (f for _, f in toc_names if f is not None)
-
-            flavorless_toc_names = [n for n, f in toc_names if f is None]
-            if flavorless_toc_names:
-                tocs = (
-                    _parse_toc_file(addon_zip.read(n).decode("utf-8-sig"))
-                    for n in flavorless_toc_names
-                )
-                interface_numbers = (
-                    i
-                    for t in tocs
-                    for s in (t.get("Interface"),)
-                    if s
-                    for i in _extract_interface_numbers(s)
-                )
-                yield _interface_numbers_to_flavours(interface_numbers)
-
-
-async def _parse_repo(get: _Get, repo: Mapping[str, Any]):
-    async with get(
-        (_API_URL / "repos" / repo["full_name"] / "releases").with_query(per_page=1)
-    ) as releases_response:
-        releases = await releases_response.json()
-
-    if releases:
-        (release,) = releases
-        maybe_release_json_asset = next(
-            (a for a in release["assets"] if a["name"] == "release.json"), None
-        )
-        if maybe_release_json_asset is not None:
-            async with get(
-                maybe_release_json_asset["browser_download_url"]
-            ) as release_json_response:
-                try:
-                    release_json_contents = await release_json_response.json(content_type=None)
-                except json.JSONDecodeError:
-                    logger.exception(
-                        "release.json is not valid JSON:"
-                        f" {maybe_release_json_asset['browser_download_url']}"
-                    )
-                    return
-
-            try:
-                release_json = _release_json_converter.structure(
-                    release_json_contents, ReleaseJson
-                )
-            except BaseValidationError:
-                logger.exception(
-                    "release.json has incorrect schema:"
-                    f" {maybe_release_json_asset['browser_download_url']}"
-                )
-                return
-
-            flavors = frozenset(m.flavor for r in release_json.releases for m in r.metadata)
-            release_json_release = release_json.releases[0]
-            try:
-                project_ids = await _extract_project_ids_from_toc_files(
-                    get,
-                    next(
-                        a["browser_download_url"]
-                        for a in release["assets"]
-                        if a["name"] == release_json_release.filename
-                    ),
-                    release_json_release.filename,
-                )
-            except StopIteration:
-                logger.warning(f"release asset does not exist: {release_json_release.filename}")
-                return
-
-        else:
-            release_archives = [
-                a
-                for a in release["assets"]
-                if a["content_type"] in {"application/zip", "application/x-zip-compressed"}
-                and a["name"].endswith(".zip")
-            ]
-            if not release_archives:
-                # Not a downloadable add-on
-                return
-
-            flavors = frozenset(
-                {
-                    f
-                    async for a in _extract_game_flavors_from_tocs(get, release_archives)
-                    for f in a
-                }
-            )
-            release_archive = release_archives[0]
-            project_ids = await _extract_project_ids_from_toc_files(
-                get, release_archive["browser_download_url"], release_archive["name"]
-            )
-
-        return Project(
-            id=repo["id"],
-            name=repo["name"],
-            full_name=repo["full_name"],
-            url=repo["html_url"],
-            description=repo["description"],
-            last_updated=dt.datetime.fromisoformat(f"{release['published_at'].rstrip('Z')}+00:00"),
-            flavors=ProjectFlavors(flavors),
-            has_release_json=maybe_release_json_asset is not None,
-            last_seen=dt.datetime.now(dt.UTC),
-            **project_ids,
-        )
-
-
 @asynccontextmanager
 async def _make_http_client(token: str):
-    from aiohttp_client_cache import CacheBackend
-    from aiohttp_client_cache.session import CachedSession
-
-    from ._http_cache import make_cache
-
     async with AsyncExitStack() as exit_stack:
-        cache_backend = CacheBackend(
-            autoclose=False,
-            cache_name="http-cache.db",
-            expire_after=_CACHE_INDEFINITELY,
-            urls_expire_after=_EXPIRE_URLS,
-            timeout=20,
-        )
-        cache_backend.responses, cache_backend.redirects = await exit_stack.enter_async_context(
-            make_cache()
-        )
         client = await exit_stack.enter_async_context(
-            CachedSession(
-                cache=cache_backend,
+            aiohttp.ClientSession(
                 connector=aiohttp.TCPConnector(limit_per_host=8),
                 headers={
                     "Accept": "application/vnd.github.v3+json",
@@ -1177,9 +978,8 @@ def _make_get(client: aiohttp.ClientSession, plain: aiohttp.ClientSession):
         session = client
         if host not in {"github.com", "api.github.com"}:
             session = plain
-            kwargs.pop("expire_after", None)
         for attempt in range(6):
-            while (  # noqa: ASYNC110
+            while (
                 delay := max(paused.get(name, 0) for name in hosts) - time.monotonic()
             ) > 0:
                 await asyncio.sleep(delay)
@@ -1203,12 +1003,12 @@ def _make_get(client: aiohttp.ClientSession, plain: aiohttp.ClientSession):
 
                     sleep_until_header = response.headers.get("X-RateLimit-Reset")
                     if sleep_until_header:
-                        sleep_until = dt.datetime.fromtimestamp(  # noqa: DTZ006
+                        sleep_until = dt.datetime.fromtimestamp(
                             int(response.headers["X-RateLimit-Reset"])
                         )
                         sleep_for = max(
                             0,
-                            (sleep_until - dt.datetime.now()).total_seconds(),  # noqa: DTZ005
+                            (sleep_until - dt.datetime.now()).total_seconds(),
                         )
                         logger.info(
                             "rate limited after"
@@ -1318,23 +1118,3 @@ async def get_projects(
         examined = {str(row["databaseId"]) for row in graphql}
         examined |= {row["nameWithOwner"].lower() for row in graphql}
         return projects, examined
-
-
-async def get_projects_to_prune(
-    *, token: str, prune_candidates: Iterable[str]
-) -> Mapping[str, Project | Literal[False]]:
-    async with _make_http_client(token) as (_, get):
-
-        async def get_repo(candidate: str):
-            try:
-                async with get(_API_URL / "repos" / candidate) as get_response:
-                    repo = await get_response.json()
-                    return (candidate, (await _parse_repo(get, repo)) or False)
-            except aiohttp.ClientResponseError:
-                return (candidate, False)
-
-        return {
-            f: s
-            for c in asyncio.as_completed(get_repo(f) for f in prune_candidates)
-            for (f, s) in (await c,)
-        }
