@@ -81,7 +81,7 @@ REPO_EXCLUDES = (
 )
 
 
-USER_AGENT = "github-wow-addon-catalogue (+https://github.com/dorupopacaliman/github-wow-addon-catalogue)"
+USER_AGENT = "github-wow-addon-catalogue (+https://github.com/heydoru/github-wow-addon-catalogue)"
 
 _API_URL = URL("https://api.github.com/")
 

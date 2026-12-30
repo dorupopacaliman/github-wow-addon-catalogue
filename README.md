@@ -1,7 +1,7 @@
 # WoW addon catalogue
 
 The list of World of Warcraft addons on GitHub that
-[Forever Launcher](https://github.com/dorupopacaliman/ps5-forever) uses to find,
+[Forever Launcher](https://github.com/heydoru/ps5-forever) uses to find,
 install and update addons. It is a fork of
 [layday/github-wow-addon-catalogue](https://github.com/layday/github-wow-addon-catalogue).
 
